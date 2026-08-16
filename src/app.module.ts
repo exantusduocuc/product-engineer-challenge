@@ -30,12 +30,18 @@ import { Category } from './products/category.entity';
     CacheModule.registerAsync({
       isGlobal: true,
       useFactory: async () => ({
-        store: await redisStore({
-          host: process.env.REDIS_HOST || 'localhost',
-          port: parseInt(process.env.REDIS_PORT || '6379', 10),
-          db: 0,
-          ttl: 60000,
-        }),
+        // `stores` (plural, array) is what @nestjs/cache-manager v3 actually
+        // reads — the previous singular `store` key was silently ignored,
+        // so the whole app fell back to cache-manager's in-memory default
+        // and never touched Redis at all (INVESTIGATION.md issue #7).
+        stores: [
+          await redisStore({
+            host: process.env.REDIS_HOST || 'localhost',
+            port: parseInt(process.env.REDIS_PORT || '6379', 10),
+            db: parseInt(process.env.REDIS_DB || '0', 10),
+            ttl: 60000,
+          }),
+        ],
       }),
     }),
     UsersModule,

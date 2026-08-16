@@ -44,7 +44,11 @@ export class ProductsService {
   }
 
   async searchProducts(query: string): Promise<Product[]> {
-    const cacheKey = 'product-search';
+    // Cache key must include the query itself — a fixed key made every
+    // search share one cached result regardless of what was searched
+    // (INVESTIGATION.md issue #4: searching "backpack" right after "mouse"
+    // returned the "mouse" results, and vice versa).
+    const cacheKey = `product-search:${query.toLowerCase()}`;
     const cached = await this.cacheManager.get<Product[]>(cacheKey);
     if (cached) {
       return cached;
@@ -82,25 +86,45 @@ export class ProductsService {
 
   async getCategoryTree(categoryId: number): Promise<any> {
     const category = await this.findCategory(categoryId);
-    return this.buildCategoryTree(category);
-  }
-
-  private buildCategoryTree(category: Category): any {
-    const tree: any = {
+    return {
       id: category.id,
       name: category.name,
-      children: [],
+      parent: await this.buildAncestorChain(category.parentId),
+      children: await this.buildDescendantTree(category.id),
     };
+  }
 
-    if (category.parentId) {
-      tree.parent = this.buildCategoryTree(category.parent);
+  // Walks upward one `parentId` at a time via an explicit query per level,
+  // instead of recursing into `category.parent.parent` — that relation was
+  // only ever eager-loaded one level deep, so it crashed with a TypeError
+  // for any category with 2+ levels of ancestors (INVESTIGATION.md issue #5).
+  private async buildAncestorChain(parentId: number | null): Promise<any> {
+    if (!parentId) {
+      return undefined;
     }
-
-    if (category.children && category.children.length > 0) {
-      tree.children = category.children.map(child => this.buildCategoryTree(child));
+    const parent = await this.categoriesRepository.findOne({ where: { id: parentId } });
+    if (!parent) {
+      return undefined;
     }
+    return {
+      id: parent.id,
+      name: parent.name,
+      parent: await this.buildAncestorChain(parent.parentId),
+    };
+  }
 
-    return tree;
+  // Same underlying issue on the way down: `category.children` was only
+  // ever eager-loaded one level deep, so deeper descendants were silently
+  // missing. Loading each level with its own explicit query fixes that.
+  private async buildDescendantTree(categoryId: number): Promise<any[]> {
+    const children = await this.categoriesRepository.find({ where: { parentId: categoryId } });
+    return Promise.all(
+      children.map(async (child) => ({
+        id: child.id,
+        name: child.name,
+        children: await this.buildDescendantTree(child.id),
+      })),
+    );
   }
 
   async processProductBatch(productIds: number[]): Promise<{ success: boolean; processed: number }> {
