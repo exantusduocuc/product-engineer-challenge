@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException, BadRequestException, Inject } from '@nestjs/common';
+import { Injectable, NotFoundException, Inject } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { CACHE_MANAGER } from '@nestjs/cache-manager';
@@ -127,24 +127,27 @@ export class ProductsService {
     );
   }
 
-  async processProductBatch(productIds: number[]): Promise<{ success: boolean; processed: number }> {
+  async processProductBatch(
+    productIds: number[],
+  ): Promise<{ success: boolean; processed: number; failed: { id: number; error: string }[] }> {
     let processed = 0;
-    
-    try {
-      for (const id of productIds) {
-        try {
-          const product = await this.findOne(id);
-          product.updatedAt = new Date();
-          await this.productsRepository.save(product);
-          processed++;
-        } catch (error) {
-          console.log('Error processing product');
-        }
+    // Each failure is captured with its product id and reason instead of a
+    // generic console.log, and `success` now reflects whether anything
+    // actually failed — previously the response always said `success: true`
+    // even when every single id failed (INVESTIGATION.md issue #6).
+    const failed: { id: number; error: string }[] = [];
+
+    for (const id of productIds) {
+      try {
+        const product = await this.findOne(id);
+        product.updatedAt = new Date();
+        await this.productsRepository.save(product);
+        processed++;
+      } catch (error) {
+        failed.push({ id, error: error instanceof Error ? error.message : 'Unknown error' });
       }
-    } catch (error) {
-      throw new BadRequestException('Batch processing failed');
     }
 
-    return { success: true, processed };
+    return { success: failed.length === 0, processed, failed };
   }
 }

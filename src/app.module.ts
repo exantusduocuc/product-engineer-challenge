@@ -3,6 +3,7 @@ import { ConfigModule } from '@nestjs/config';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { CacheModule } from '@nestjs/cache-manager';
 import { redisStore } from 'cache-manager-ioredis-yet';
+import { RedisKeyvAdapter } from './cache/redis-keyv-adapter';
 import { AppController } from './app.controller';
 import { AppService } from './app.service';
 import { UsersModule } from './users/users.module';
@@ -33,14 +34,19 @@ import { Category } from './products/category.entity';
         // `stores` (plural, array) is what @nestjs/cache-manager v3 actually
         // reads — the previous singular `store` key was silently ignored,
         // so the whole app fell back to cache-manager's in-memory default
-        // and never touched Redis at all (INVESTIGATION.md issue #7).
+        // and never touched Redis at all (INVESTIGATION.md issue #7). The
+        // store also needs wrapping in RedisKeyvAdapter — see that file for
+        // why the raw cache-manager-ioredis-yet store isn't Keyv-compatible
+        // on its own.
         stores: [
-          await redisStore({
-            host: process.env.REDIS_HOST || 'localhost',
-            port: parseInt(process.env.REDIS_PORT || '6379', 10),
-            db: parseInt(process.env.REDIS_DB || '0', 10),
-            ttl: 60000,
-          }),
+          new RedisKeyvAdapter(
+            await redisStore({
+              host: process.env.REDIS_HOST || 'localhost',
+              port: parseInt(process.env.REDIS_PORT || '6379', 10),
+              db: parseInt(process.env.REDIS_DB || '0', 10),
+              ttl: 60000,
+            }),
+          ),
         ],
       }),
     }),

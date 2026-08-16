@@ -235,3 +235,43 @@ reads as opaque and unhelpful to users and support alike.
 **Status:** not yet fixed. Proposed fix: add a global `ExceptionFilter` that normalizes error
 responses consistently across the API, logging full detail server-side without leaking internals to
 the client.
+
+---
+
+## 🔴 Critical — found while implementing the fix for Issue #7
+
+### Issue #9 — Redis store isn't Keyv-compatible; app fails to boot once actually wired up
+
+**Symptom explained:** not one of the originally reported symptoms — this bug was latent and never
+manifested in practice, because Issue #7 meant the Redis store was never actually passed to Keyv in
+the first place. Fixing #7 (routing the store through the `stores` key Keyv actually reads) is what
+exposed it.
+
+**Root cause:** `keyv@5` (used internally by `cache-manager@7` / `@nestjs/cache-manager@3`) requires
+a storage adapter exposing `get`, `set`, `delete`, and `clear` — enforced by Keyv's own
+`_isValidStorageAdapter` check. `cache-manager-ioredis-yet` implements the older `cache-manager`
+`Store` interface instead (`get`, `set`, `del`, `reset`): same `get`/`set` signatures, but the
+delete/clear methods are named differently. Passed directly into `stores`, Keyv's constructor throws
+immediately.
+
+A second, related problem surfaced at the type level: `cache-manager-ioredis-yet`'s own type
+declarations import `Store`/`Config` from `cache-manager`, but the installed `cache-manager@7` no
+longer exports either — so its `RedisStore` type is missing `get`/`set`/`del`/`reset` even though
+they exist at runtime (confirmed by reading the compiled package source directly).
+
+**Reproduction:** after fixing Issue #7 (`store` → `stores`) and restarting the app, it failed to
+boot entirely:
+```
+ERROR [ExceptionHandler] Error: Invalid storage adapter
+    at new Keyv (.../keyv/dist/index.cjs:299:15)
+    at cachingFactory (.../@nestjs/cache-manager/dist/cache.providers.js:35:24)
+```
+
+**Impact:** without this fix, correctly wiring up Redis caching (the fix for #7) would have taken
+the entire application down at startup — a regression worse than the bug it was meant to fix.
+
+**Fix applied:** added a small adapter (`RedisKeyvAdapter`) that wraps the `cache-manager-ioredis-yet`
+store and aliases `del` → `delete` and `reset` → `clear`, satisfying Keyv's interface without adding
+any new dependency. A local TypeScript interface describes the store's real runtime shape (verified
+by reading its compiled source), since the package's own published types are broken against the
+installed `cache-manager` version.
