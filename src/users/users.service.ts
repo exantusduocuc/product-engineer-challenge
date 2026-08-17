@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException, Inject } from '@nestjs/common';
+import { Injectable, NotFoundException, ConflictException, Inject } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { CACHE_MANAGER } from '@nestjs/cache-manager';
@@ -44,6 +44,14 @@ export class UsersService {
   }
 
   async create(createUserDto: CreateUserDto): Promise<User> {
+    // `email` is unique at the DB level, but nothing checked that before
+    // insert — a duplicate passed DTO validation and crashed with a raw
+    // Postgres unique-constraint error instead of a clean, expected 409.
+    const existing = await this.usersRepository.findOne({ where: { email: createUserDto.email } });
+    if (existing) {
+      throw new ConflictException(`Email ${createUserDto.email} is already in use`);
+    }
+
     const user = this.usersRepository.create(createUserDto);
     const saved = await this.usersRepository.save(user);
     await this.cacheManager.del('users:all');

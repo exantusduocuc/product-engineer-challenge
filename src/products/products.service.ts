@@ -34,13 +34,30 @@ export class ProductsService {
   }
 
   async create(createProductDto: CreateProductDto): Promise<Product> {
+    // A categoryId that doesn't exist passed DTO validation (it's just an
+    // integer) and then crashed with a raw foreign-key-violation error from
+    // Postgres on save() — checking existence first gives a clear 404
+    // instead (INVESTIGATION.md issue #11).
+    if (createProductDto.categoryId !== undefined) {
+      await this.findCategory(createProductDto.categoryId);
+    }
     const product = this.productsRepository.create(createProductDto);
-    return this.productsRepository.save(product);
+    const saved = await this.productsRepository.save(product);
+    // Search results are cached per-query now (issue #4 fix), but nothing
+    // ever invalidated them when the catalog changed — a search that
+    // returned [] before this product existed would keep returning [] for
+    // up to 60s after it was created (INVESTIGATION.md issue #13). There's
+    // no per-query key tracking, so clearing the whole cache is the simplest
+    // correct fix; the only other cached data (users) just gets a harmless
+    // extra cache miss.
+    await this.cacheManager.clear();
+    return saved;
   }
 
   async remove(id: number): Promise<void> {
     const product = await this.findOne(id);
     await this.productsRepository.remove(product);
+    await this.cacheManager.clear();
   }
 
   async searchProducts(query: string): Promise<Product[]> {
@@ -80,6 +97,12 @@ export class ProductsService {
   }
 
   async createCategory(dto: CreateCategoryDto): Promise<Category> {
+    // Same issue as categoryId on products: a non-existent parentId passed
+    // DTO validation and crashed with a raw foreign-key-violation error on
+    // save() instead of a clear 404 (INVESTIGATION.md issue #11).
+    if (dto.parentId !== undefined) {
+      await this.findCategory(dto.parentId);
+    }
     const category = this.categoriesRepository.create(dto);
     return this.categoriesRepository.save(category);
   }

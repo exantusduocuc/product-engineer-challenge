@@ -134,8 +134,18 @@ empty) cached result — confirming any prior search poisons every subsequent se
 **Impact:** product search is a core discovery feature; the bug is silent (no error, wrong data),
 so every user after the first searcher in a 60s window sees incorrect results without knowing it.
 
-**Status:** not yet fixed. Proposed fix: include the normalized query in the cache key (e.g.
-`` `product-search:${query.toLowerCase()}` ``).
+**Fix applied:** the cache key now includes the normalized query (`` `product-search:${query.toLowerCase()}` ``).
+
+**Re-verification:** re-tested by checking out `main` (the original code, pre-fix) and firing the
+same two queries back-to-back:
+```
+$ curl -s "http://localhost:3000/products/search?q=mouse" && echo && curl -s ".../search?q=backpack"
+[{"id":1,"name":"Wireless Mouse", ...}]
+[{"id":1,"name":"Wireless Mouse", ...}]   <- backpack query returned the mouse result — bug confirmed on main
+```
+Then the same two requests were re-run on the fix branch, immediately after each other (no
+60-second gap): `mouse` correctly returned only Wireless Mouse, and `backpack` correctly returned
+Backpack + Backpack Test — confirming the fix.
 
 ---
 
@@ -161,8 +171,10 @@ TypeError: Cannot read properties of undefined (reading 'id')
 **Impact:** any category with 2+ levels of ancestors breaks this endpoint — a normal catalog shape,
 not an edge case.
 
-**Status:** not yet fixed. Proposed fix: walk the ancestor chain with explicit queries (following
-`parentId` upward until `null`) instead of assuming the relation tree was fully eager-loaded.
+**Fix applied:** the ancestor chain is now walked with explicit queries (following `parentId`
+upward until `null`) instead of assuming the relation tree was fully eager-loaded. The same fix was
+applied symmetrically to descendants (`children`), which had the identical bug in the other
+direction — see the note in Issue #5's fix in the code for details.
 
 ---
 
@@ -188,8 +200,9 @@ would have its own disconnected in-memory cache, causing users to see inconsiste
 on which instance served their request. This is the root explanation for "cache behavior does not
 match expectations."
 
-**Status:** not yet fixed. Proposed fix: pass the Redis store as `stores: [redisStore]` (matching
-the installed package's expected shape), and use `process.env.REDIS_DB` instead of a hardcoded `0`.
+**Fix applied:** the Redis store is now passed as `stores: [redisStore]` (matching the installed
+package's expected shape), and `process.env.REDIS_DB` is used instead of a hardcoded `0`. Wiring
+this up correctly surfaced a second, deeper bug — see Issue #9.
 
 ---
 
@@ -211,9 +224,9 @@ Server log: `Error processing product` — no id, no reason.
 **Impact:** whoever operates the catalog (admin/ops) has no signal that an update failed, beyond
 manually comparing `processed` to the array length — and even then, no idea which id or why.
 
-**Status:** not yet fixed. Proposed fix: collect individual failures with their id/reason and return
-them in the response (e.g. `{ success, processed, failed: [{ id, error }] }`), with `success`
-reflecting whether anything actually failed.
+**Fix applied:** individual failures are now collected with their id/reason and returned in the
+response (`{ success, processed, failed: [{ id, error }] }`), with `success` reflecting whether
+anything actually failed.
 
 ---
 
@@ -232,9 +245,10 @@ API is only as clear as whatever the developer happened to think of.
 **Impact:** doesn't cause a bug on its own, but it's the reason every unhandled error in this system
 reads as opaque and unhelpful to users and support alike.
 
-**Status:** not yet fixed. Proposed fix: add a global `ExceptionFilter` that normalizes error
-responses consistently across the API, logging full detail server-side without leaking internals to
-the client.
+**Fix applied:** a global `ExceptionFilter` now normalizes error responses consistently across the
+API. Anticipated exceptions pass through unchanged; unanticipated ones get a generic client-facing
+message plus a correlation `errorId`, while the full detail (stack trace, request params/body,
+redacted for sensitive fields) goes only to the server log.
 
 ---
 
@@ -275,3 +289,131 @@ store and aliases `del` → `delete` and `reset` → `clear`, satisfying Keyv's 
 any new dependency. A local TypeScript interface describes the store's real runtime shape (verified
 by reading its compiled source), since the package's own published types are broken against the
 installed `cache-manager` version.
+
+---
+
+## Considered and ruled out
+
+**Category cycles (`Category.parentId`):** initially flagged as a risk — a cyclic parent chain
+(A → B → A) would send the new `buildAncestorChain`/`buildDescendantTree` recursion (Issue #5's fix)
+into infinite recursion. On closer inspection this isn't reachable through the API: there is no
+`PATCH`/`PUT` endpoint for categories, only `POST` (create) and read endpoints, and `parentId` can
+only ever reference a category that already exists at creation time. Since ids are never reassigned,
+the parent graph is structurally guaranteed to be a forest (no cycles possible) as long as data only
+enters through this API. No fix applied — there's nothing to fix.
+
+---
+
+## Additional validation gaps found on re-audit
+
+A second, more careful pass over every DTO, entity, service, and controller (prompted by finding the
+duplicate-email crash while testing Issue #8's filter) turned up several more instances of the same
+underlying pattern: input that passes DTO validation but crashes with a raw, untranslated database
+error instead of a clean 4xx response. Each is its own root cause, but they all produce the same
+symptom family ("vague or misleading error messages" / "data inconsistent or missing").
+
+### Issue #10 — Foreign-key and quantity fields accepted decimals
+
+**Symptom explained:** "Vague or misleading error messages"
+
+**Root cause:** `categoryId`, `parentId`, `userId`, `productId`, and `quantity` were all validated
+with `@IsNumber()`, which accepts decimals (e.g. `1.5`). All of them map to integer columns (primary
+keys, foreign keys, or a unit count), so a decimal value passes validation and then crashes with a
+raw Postgres type error when TypeORM tries to write it.
+
+**Fix applied:** changed all five fields to `@IsInt()` in `CreateProductDto`, `CreateCategoryDto`,
+`OrderItemDto`, and `CreateOrderDto`.
+
+---
+
+### Issue #11 — No existence check for `categoryId` / `parentId` before insert
+
+**Symptom explained:** "Vague or misleading error messages"
+
+**Root cause:** `ProductsService.create()` and `.createCategory()` passed `categoryId`/`parentId`
+straight to `save()` without checking whether the referenced row exists. An id that doesn't exist
+passes DTO validation (it's just a valid integer) and then crashes with a raw foreign-key-violation
+error from Postgres, instead of a clear 404.
+
+**Fix applied:** both methods now call `findCategory(id)` first when the field is provided, which
+throws a proper `NotFoundException` (`Category #9999 not found`) before ever reaching the database.
+
+---
+
+### Issue #12 — `PATCH /orders/:id/status` didn't validate the status value
+
+**Symptom explained:** "Vague or misleading error messages"
+
+**Root cause:** the controller read the body as `@Body('status') status: OrderStatus` — a
+TypeScript type annotation only, not a runtime check. Any string (`{"status": "banana"}`) passed
+straight through to `ordersRepository.save()`, which crashed with a raw Postgres
+"invalid input value for enum" error instead of a clean validation error.
+
+**Fix applied:** added `UpdateOrderStatusDto` with `@IsEnum(OrderStatus)` and switched the controller
+to use it via `@Body()`, so an invalid status is now rejected with a clear 400 before it ever reaches
+the database.
+
+---
+
+### Issue #13 — Product search cache never invalidates when the catalog changes
+
+**Symptom explained:** "Cache behavior does not match expectations"
+
+**Root cause:** fixing Issue #4 made each search query cache under its own key, but nothing ever
+invalidated those cached entries when a product was created, updated, or removed. A search that
+returned `[]` before a matching product existed would keep returning that stale `[]` for up to 60
+seconds after the product was created.
+
+**Fix applied:** `ProductsService.create()` and `.remove()` now call `cacheManager.clear()` after
+writing. There's no per-query key tracking in place, so this clears the entire cache (including the
+unrelated user cache) rather than only the affected search keys — a deliberately simple fix given
+how little this app actually caches; the only cost is a harmless extra cache miss elsewhere.
+
+---
+
+### Issue #14 — `CreateOrderDto.items` had no minimum length
+
+**Symptom explained:** "Data is sometimes inconsistent or missing"
+
+**Root cause:** `items` was validated with `@IsArray()` only, so `items: []` passed validation and
+created a real order with no line items and `total: 0`.
+
+**Fix applied:** added `@ArrayMinSize(1)`, rejecting empty item arrays with a clear 400.
+
+---
+
+### Issue #15 — No duplicate-email check before insert
+
+**Symptom explained:** "Vague or misleading error messages"
+
+**Root cause:** `email` is unique at the DB level (`@Column({ unique: true })`), but `UsersService.create()`
+never checked for an existing email before calling `save()`. This was actually how Issue #8's global
+exception filter first got tested: creating a second user with the same email produced a
+raw, unhandled crash instead of a clean validation error.
+
+**Reproduction:** `POST /users` twice with the same email. First call succeeds; second call crashed
+with:
+```
+ERROR [ExceptionsHandler] [<id>] POST /users params={} body={"email":"duplicado@test.com","name":"Test User"} - QueryFailedError: duplicate key value violates unique constraint "UQ_97672ac88f789774dd47f7c8be3"
+```
+returning a generic `{"statusCode":500,"message":"Internal server error","errorId":"..."}` to the
+client — a normal, expected business case (someone signing up twice) treated as an unanticipated
+server crash.
+
+**Impact:** duplicate signups are a routine occurrence, not an edge case — this was the single most
+likely error a real user would hit, and it gave them nothing actionable.
+
+**Fix applied:** `create()` now checks for an existing user with the same email first and throws a
+`ConflictException` (`Email ... is already in use`, HTTP 409) before ever reaching the database. As
+an anticipated exception, it no longer triggers the exception filter's error-level log — the
+duplicate-email log noise is gone because the case is now handled, not because logging was reduced.
+
+---
+
+## Minor cleanup (not bugs, no user-facing effect)
+
+- **Unused `cacheManager` injection in `OrdersService`:** never called anywhere in the file (orders
+  were never cached) — removed, along with the now-unused `ProductsService` injection (order
+  creation/cancellation talk to `Product` directly through the transaction manager since Issue #3's
+  fix) and the `ProductsModule` import in `OrdersModule` that existed only to support it.
+- **Unused `IsBoolean` import in `create-product.dto.ts`:** imported but never used — removed.

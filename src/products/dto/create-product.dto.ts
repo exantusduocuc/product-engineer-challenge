@@ -1,4 +1,4 @@
-import { IsString, IsNumber, IsOptional, Min, IsBoolean } from 'class-validator';
+import { IsString, IsNumber, IsInt, IsOptional, Min } from 'class-validator';
 
 export class CreateProductDto {
   @IsString()
@@ -12,12 +12,16 @@ export class CreateProductDto {
   @Min(0)
   price: number;
 
-  @IsNumber()
+  @IsInt()
   @Min(0)
   @IsOptional()
   stock?: number;
 
-  @IsNumber()
+  // categoryId is a foreign key, always a whole number — @IsNumber() alone
+  // accepts decimals like 1.5, which pass validation and then crash with a
+  // raw Postgres error when TypeORM tries to write them into an integer
+  // column (INVESTIGATION.md issue #10).
+  @IsInt()
   @IsOptional()
   categoryId?: number;
 }
@@ -30,7 +34,7 @@ export class CreateCategoryDto {
   @IsOptional()
   description?: string;
 
-  @IsNumber()
+  @IsInt()
   @IsOptional()
   parentId?: number;
 }
